@@ -394,7 +394,7 @@ function renderDashboard(app) {
     const resultatCour= Math.max(0, caCour   - totDepsHT);
 
     // CA du mois courant
-    const encMois     = calcEncaissementsMois(s.id, annee, moisCur);
+    const encMois     = calcEncaissementsMois(s.id, annee, moisCur, true);
 
     // Rémunérations
     const salDeps     = getDepenses(s.id).filter(d => d.categorie === 'salaire');
@@ -678,7 +678,7 @@ function renderDashboard(app) {
   const mensuelRows = societes.length > 0 ? societes.map(s => {
     const cells = moisLabels.map((lbl, i) => {
       const m   = i + 1;
-      const enc = calcEncaissementsMois(s.id, annee, m);
+      const enc = calcEncaissementsMois(s.id, annee, m, true);
       const cur = m === moisCur;
       const cls = cur ? 'bg-blue-950/30 font-semibold' : '';
       const col = enc.totalRecuHT > 0 ? 'text-emerald-400' : enc.totalHT > 0 ? 'text-slate-400' : 'text-slate-800';
@@ -1820,20 +1820,32 @@ function calcSalaireNetMois(dep, annee, mois) {
 // Encaissements prévisionnels pour un mois/année (CA facturé décalé du délai de paiement)
 // Chaque entrée est annotée avec recu: true/false/null
 // recu: true = paiement confirmé, false = en attente explicite, null = pas encore de statut
-function calcEncaissementsMois(societeId, annee, mois) {
+// tresorerie: true  → toujours appliquer le délai de paiement (vue calendrier/cash flow)
+//             false → mode fiscal : IS sans décalage, IR avec décalage (défaut)
+function calcEncaissementsMois(societeId, annee, mois, tresorerie = false) {
+  const soc      = (STATE.societes || []).find(s => s.id === societeId);
+  const isIS     = soc?.regime_fiscal === 'is';
   const missions = getMissionsActives(societeId);
   let totalHT = 0, totalTTC = 0, totalRecuHT = 0, totalConfirmHT = 0;
   const detail = [];
   missions.forEach(m => {
-    const decalage = Math.round((m.delai_paiement || 30) / 30);
-    let mFact = mois - decalage;
-    let aFact = annee;
-    while (mFact <= 0) { mFact += 12; aFact--; }
+    let mFact, aFact;
+    if (isIS && !tresorerie) {
+      // Comptabilité d'engagement : CA reconnu à la date de facturation, sans décalage
+      mFact = mois;
+      aFact = annee;
+    } else {
+      // Comptabilité de trésorerie : CA reconnu à l'encaissement (délai de paiement)
+      const decalage = Math.round((m.delai_paiement || 30) / 30);
+      mFact = mois - decalage;
+      aFact = annee;
+      while (mFact <= 0) { mFact += 12; aFact--; }
+    }
     if (isMoisHorsMission(m, aFact, mFact)) return;
     const c = calcCRACell(m, aFact, mFact);
     if (c.caHT > 0) {
       const p = getPaiement(m.id, aFact, mFact);
-      const recu = p ? p.recu : null; // null = pas encore statué
+      const recu = p ? p.recu : null;
       totalHT  += c.caHT;
       totalTTC += c.caTTC;
       if (recu === true) totalRecuHT   += c.caHT;
@@ -1856,14 +1868,39 @@ function calcEncaissementsAnnee(societeId, annee) {
   return { caHT, caTTC, recuHT, confirmHT };
 }
 
-// Assiette courante = CA confirmé reçu (recu: true) + autres revenus de l'année courante
+// Assiette courante :
+//   IS  → CA facturé sur les mois déjà écoulés de l'année (comptabilité d'engagement)
+//   IR  → CA effectivement encaissé (recu: true) sur l'année
 function calcAssietteCourante(societeId, annee = new Date().getFullYear()) {
+  const soc  = (STATE.societes || []).find(s => s.id === societeId);
+  const isIS = soc?.regime_fiscal === 'is';
   const enc = calcEncaissementsAnnee(societeId, annee);
+  if (isIS) {
+    const now      = new Date();
+    const curYear  = now.getFullYear();
+    if (annee < curYear) {
+      // Année passée : tout l'exercice est clôturé → CA annuel complet
+      return enc.caHT;
+    } else if (annee > curYear) {
+      // Année future : compter uniquement les paiements déjà confirmés/reçus
+      return enc.confirmHT + calcAutresRevenusAnnee(societeId, annee);
+    } else {
+      // Année courante : CA facturé sur les mois déjà écoulés
+      const moisMax = now.getMonth() + 1;
+      let total = 0;
+      for (let m = 1; m <= moisMax; m++) total += calcEncaissementsMois(societeId, annee, m).totalHT;
+      return total + calcAutresRevenusAnnee(societeId, annee);
+    }
+  }
   return enc.recuHT + calcAutresRevenusAnnee(societeId, annee);
 }
 
-// Assiette intermédiaire = reçu + confirmé (en attente) + autres revenus
+// Assiette intermédiaire :
+//   IS  → identique à l'assiette courante (tout ce qui est facturé est confirmé)
+//   IR  → reçu + confirmé en attente + autres revenus
 function calcAssietteIntermediaire(societeId, annee = new Date().getFullYear()) {
+  const soc  = (STATE.societes || []).find(s => s.id === societeId);
+  if (soc?.regime_fiscal === 'is') return calcAssietteCourante(societeId, annee);
   const enc = calcEncaissementsAnnee(societeId, annee);
   return enc.confirmHT + calcAutresRevenusAnnee(societeId, annee);
 }
@@ -2014,7 +2051,7 @@ function renderSocBilan(soc) {
   // ── Pré-calcul par mois ──────────────────────────────────────────────────
   const moisData = Array.from({ length: 12 }, (_, i) => {
     const mois = i + 1;
-    const enc  = calcEncaissementsMois(soc.id, annee, mois);
+    const enc  = calcEncaissementsMois(soc.id, annee, mois, true);
     const totDepsHT = depenses.reduce((s, d) => s + calcDepenseMois(d, annee, mois), 0);
     return { mois, enc, totDepsHT, resultatHT: enc.totalHT - totDepsHT };
   });
