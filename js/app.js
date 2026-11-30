@@ -1905,6 +1905,41 @@ function calcAssietteIntermediaire(societeId, annee = new Date().getFullYear()) 
   return enc.confirmHT + calcAutresRevenusAnnee(societeId, annee);
 }
 
+// Flux inter-exercices (IS uniquement) :
+//   creances : factures de `annee` encaissées en `annee+1`
+//   arrieres : factures de `annee-1` encaissées en `annee`
+function calcReliquat(societeId, annee) {
+  const soc = (STATE.societes || []).find(s => s.id === societeId);
+  if (soc?.regime_fiscal !== 'is') return { creances: [], arrieres: [] };
+  const missions = getMissionsActives(societeId);
+  const creances = [], arrieres = [];
+  missions.forEach(m => {
+    const decalage = Math.round((m.delai_paiement || 30) / 30);
+    if (decalage === 0) return;
+    // Créances : factures de `annee` dont moisFact + decalage > 12
+    for (let mFact = Math.max(1, 13 - decalage); mFact <= 12; mFact++) {
+      if (isMoisHorsMission(m, annee, mFact)) continue;
+      const c = calcCRACell(m, annee, mFact);
+      if (c.caHT <= 0) continue;
+      const p = getPaiement(m.id, annee, mFact);
+      creances.push({ mission: m, moisFact: mFact, anneeFact: annee,
+        moisEnc: mFact + decalage - 12, anneeEnc: annee + 1,
+        caHT: c.caHT, recu: p?.recu ?? null });
+    }
+    // Arriérés : factures de `annee-1` dont moisFact + decalage > 12
+    for (let mFact = Math.max(1, 13 - decalage); mFact <= 12; mFact++) {
+      if (isMoisHorsMission(m, annee - 1, mFact)) continue;
+      const c = calcCRACell(m, annee - 1, mFact);
+      if (c.caHT <= 0) continue;
+      const p = getPaiement(m.id, annee - 1, mFact);
+      arrieres.push({ mission: m, moisFact: mFact, anneeFact: annee - 1,
+        moisEnc: mFact + decalage - 12, anneeEnc: annee,
+        caHT: c.caHT, recu: p?.recu ?? null });
+    }
+  });
+  return { creances, arrieres };
+}
+
 // Totaux annuels dépenses
 function calcDepensesAnnee(societeId, annee) {
   const deps = getDepenses(societeId);
@@ -2048,7 +2083,9 @@ function renderSocBilan(soc) {
   const moisCourant   = now.getMonth() + 1;
   const anneeCourante = now.getFullYear();
 
-  // ── Pré-calcul par mois ──────────────────────────────────────────────────
+  const isIS = soc.regime_fiscal === 'is';
+
+  // ── Pré-calcul par mois — toujours en mode trésorerie (délai paiement) ──
   const moisData = Array.from({ length: 12 }, (_, i) => {
     const mois = i + 1;
     const enc  = calcEncaissementsMois(soc.id, annee, mois, true);
@@ -2111,15 +2148,20 @@ function renderSocBilan(soc) {
           ? 'Prévu prochainement ⏳ — cliquer pour retirer le statut'
           : 'Cliquer pour confirmer la réception du paiement';
 
-      const cellBg = enc.recu === true ? 'bg-emerald-950/30' : enc.recu === false ? 'bg-blue-950/20' : 'bg-slate-800/20';
+      const crossYear = enc.anneeFact !== annee;
+      const cellBg = crossYear
+        ? (enc.recu === true ? 'bg-emerald-950/30' : 'bg-amber-950/20')
+        : (enc.recu === true ? 'bg-emerald-950/30' : enc.recu === false ? 'bg-blue-950/20' : 'bg-slate-800/20');
+      const crossBorder = crossYear ? 'border-l-2 border-amber-500/60' : '';
 
-      return `<td class="${TD(isCur, cellBg)}">
+      return `<td class="${TD(isCur, cellBg + ' ' + crossBorder)}">
         <div class="flex flex-col items-center gap-0.5">
-          <span class="${enc.recu === true ? 'text-emerald-300' : enc.recu === false ? 'text-amber-400/70' : 'text-slate-400'} font-medium">${fmtE(enc.caHT)}</span>
+          ${crossYear ? `<span class="text-amber-500 text-xs leading-3 font-medium" title="Facture ${enc.anneeFact} comptabilisée sur l'exercice ${enc.anneeFact}">↩ ${enc.anneeFact}</span>` : ''}
+          <span class="${enc.recu === true ? 'text-emerald-300' : enc.recu === false ? 'text-amber-400/70' : crossYear ? 'text-amber-200/60' : 'text-slate-400'} font-medium">${fmtE(enc.caHT)}</span>
           <button onclick="togglePaiement('${m.id}',${enc.anneeFact},${enc.moisFact},'${soc.id}')"
             class="text-xs px-1.5 py-0 rounded ${btnCls} transition-colors leading-4"
             title="${btnTitle}">${btnIcon}</button>
-          <div class="text-slate-500 text-xs mt-0.5 leading-3">Fact. ${moisLabels[enc.moisFact-1]}${enc.anneeFact !== annee ? ' '+enc.anneeFact : ''}</div>
+          <div class="${crossYear ? 'text-amber-600' : 'text-slate-500'} text-xs mt-0.5 leading-3">Fact. ${moisLabels[enc.moisFact-1]}</div>
         </div>
       </td>`;
     }).join('');
@@ -2445,6 +2487,7 @@ function renderSocBilan(soc) {
     </table>
   </div>
   ${renderRemunerations(soc, annee)}
+  ${renderReliquat(soc, annee)}
   ${renderSimuFiscale(soc)}
   ${renderSimuFiscaleIS(soc)}`;
 }
@@ -3099,6 +3142,52 @@ function calcDepensesAnnee_dep(dep, annee) {
   let total = 0;
   for (let m = 1; m <= 12; m++) total += calcDepenseMois(dep, annee, m);
   return total;
+}
+
+function renderReliquat(soc, annee) {
+  if (soc.regime_fiscal !== 'is') return '';
+  const { creances, arrieres } = calcReliquat(soc.id, annee);
+  if (creances.length === 0 && arrieres.length === 0) return '';
+  const ML = ['Jan','Fév','Mar','Avr','Mai','Jun','Jul','Aoû','Sep','Oct','Nov','Déc'];
+  const fmtItem = (x, side) => {
+    const isCreance = side === 'creance';
+    const bg    = x.recu === true ? 'bg-emerald-950/20 border-emerald-800/30'
+                : isCreance       ? 'bg-amber-950/15 border-amber-800/30'
+                :                   'bg-sky-950/15 border-sky-800/30';
+    const col   = x.recu === true ? 'text-emerald-400' : isCreance ? 'text-amber-300' : 'text-sky-300';
+    const icon  = x.recu === true ? '✓ ' : x.recu === false ? '⏳ ' : '';
+    return `<div class="flex items-center justify-between ${bg} border rounded px-3 py-1.5 text-xs">
+      <span class="text-slate-300 font-medium">${x.mission.client}</span>
+      <span class="text-slate-500">Fact. ${ML[x.moisFact-1]} ${x.anneeFact} → encaissement ${ML[x.moisEnc-1]} ${x.anneeEnc}</span>
+      <span class="${col} font-semibold">${icon}${fmtE(x.caHT)}</span>
+    </div>`;
+  };
+  const totalC = creances.reduce((s, x) => s + x.caHT, 0);
+  const totalA = arrieres.reduce((s, x) => s + x.caHT, 0);
+  const recuA  = arrieres.filter(x => x.recu === true).reduce((s, x) => s + x.caHT, 0);
+  const creancesBlock = creances.length === 0 ? '' : `
+    <div class="mb-3">
+      <div class="flex items-center gap-2 mb-2">
+        <span class="text-xs font-semibold text-amber-400 uppercase tracking-wide">📤 Créances clients — factures ${annee} payables en ${annee+1}</span>
+        <span class="text-amber-300 font-bold text-sm">${fmtE(totalC)}</span>
+      </div>
+      <div class="space-y-1">${creances.map(x => fmtItem(x, 'creance')).join('')}</div>
+    </div>`;
+  const arrieresBlock = arrieres.length === 0 ? '' : `
+    <div>
+      <div class="flex items-center gap-2 mb-2">
+        <span class="text-xs font-semibold text-sky-400 uppercase tracking-wide">📥 Arriérés ${annee-1} à encaisser en ${annee}</span>
+        <span class="text-sky-300 font-bold text-sm">${fmtE(totalA)}</span>
+        ${recuA > 0 ? `<span class="text-emerald-400 text-xs">· ✓ ${fmtE(recuA)} reçus</span>` : ''}
+      </div>
+      <div class="space-y-1">${arrieres.map(x => fmtItem(x, 'arriere')).join('')}</div>
+    </div>`;
+  return `
+  <div class="mb-6 bg-slate-800/50 border border-slate-600/60 rounded-xl p-4">
+    <h3 class="text-sm font-semibold text-slate-200 mb-4">🔄 Flux inter-exercices <span class="text-xs text-slate-500 font-normal ml-1">(comptabilité d'engagement IS)</span></h3>
+    ${creancesBlock}
+    ${arrieresBlock}
+  </div>`;
 }
 
 function renderSimuFiscaleIS(soc) {
