@@ -1869,38 +1869,16 @@ function calcEncaissementsAnnee(societeId, annee) {
 }
 
 // Assiette courante :
-//   IS  → CA facturé sur les mois déjà écoulés de l'année (comptabilité d'engagement)
-//   IR  → CA effectivement encaissé (recu: true) sur l'année
+// IS et IR : même logique, mais IS utilise la date de FACTURATION (fiscal mode, pas de décalage)
+//            et IR utilise la date d'ENCAISSEMENT (fiscal mode avec décalage)
+// Assiette courante  = paiements effectivement reçus (recu: true)
+// Assiette interméd. = paiements reçus + confirmés (recu: true ou false)
 function calcAssietteCourante(societeId, annee = new Date().getFullYear()) {
-  const soc  = (STATE.societes || []).find(s => s.id === societeId);
-  const isIS = soc?.regime_fiscal === 'is';
   const enc = calcEncaissementsAnnee(societeId, annee);
-  if (isIS) {
-    const now      = new Date();
-    const curYear  = now.getFullYear();
-    if (annee < curYear) {
-      // Année passée : tout l'exercice est clôturé → CA annuel complet
-      return enc.caHT;
-    } else if (annee > curYear) {
-      // Année future : compter uniquement les paiements déjà confirmés/reçus
-      return enc.confirmHT + calcAutresRevenusAnnee(societeId, annee);
-    } else {
-      // Année courante : CA facturé sur les mois déjà écoulés
-      const moisMax = now.getMonth() + 1;
-      let total = 0;
-      for (let m = 1; m <= moisMax; m++) total += calcEncaissementsMois(societeId, annee, m).totalHT;
-      return total + calcAutresRevenusAnnee(societeId, annee);
-    }
-  }
   return enc.recuHT + calcAutresRevenusAnnee(societeId, annee);
 }
 
-// Assiette intermédiaire :
-//   IS  → identique à l'assiette courante (tout ce qui est facturé est confirmé)
-//   IR  → reçu + confirmé en attente + autres revenus
 function calcAssietteIntermediaire(societeId, annee = new Date().getFullYear()) {
-  const soc  = (STATE.societes || []).find(s => s.id === societeId);
-  if (soc?.regime_fiscal === 'is') return calcAssietteCourante(societeId, annee);
   const enc = calcEncaissementsAnnee(societeId, annee);
   return enc.confirmHT + calcAutresRevenusAnnee(societeId, annee);
 }
