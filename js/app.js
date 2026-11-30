@@ -1822,7 +1822,7 @@ function calcSalaireNetMois(dep, annee, mois) {
 // recu: true = paiement confirmé, false = en attente explicite, null = pas encore de statut
 function calcEncaissementsMois(societeId, annee, mois) {
   const missions = getMissionsActives(societeId);
-  let totalHT = 0, totalTTC = 0, totalRecuHT = 0;
+  let totalHT = 0, totalTTC = 0, totalRecuHT = 0, totalConfirmHT = 0;
   const detail = [];
   missions.forEach(m => {
     const decalage = Math.round((m.delai_paiement || 30) / 30);
@@ -1836,53 +1836,36 @@ function calcEncaissementsMois(societeId, annee, mois) {
       const recu = p ? p.recu : null; // null = pas encore statué
       totalHT  += c.caHT;
       totalTTC += c.caTTC;
-      if (recu === true) totalRecuHT += c.caHT;
+      if (recu === true) totalRecuHT   += c.caHT;
+      if (recu !== null && recu !== undefined) totalConfirmHT += c.caHT;
       detail.push({ missionId: m.id, client: m.client, caHT: c.caHT, caTTC: c.caTTC,
                     moisFact: mFact, anneeFact: aFact, tva: m.tva, recu });
     }
   });
-  return { totalHT, totalTTC, totalRecuHT, detail };
+  return { totalHT, totalTTC, totalRecuHT, totalConfirmHT, detail };
 }
 
 // Totaux annuels revenus (prévisionnel complet + confirmé)
 function calcEncaissementsAnnee(societeId, annee) {
-  let caHT = 0, caTTC = 0, recuHT = 0;
+  let caHT = 0, caTTC = 0, recuHT = 0, confirmHT = 0;
   for (let m = 1; m <= 12; m++) {
     const e = calcEncaissementsMois(societeId, annee, m);
-    caHT += e.totalHT; caTTC += e.totalTTC; recuHT += e.totalRecuHT;
+    caHT += e.totalHT; caTTC += e.totalTTC; recuHT += e.totalRecuHT; confirmHT += e.totalConfirmHT;
   }
   caHT += calcAutresRevenusAnnee(societeId, annee);
-  return { caHT, caTTC, recuHT };
+  return { caHT, caTTC, recuHT, confirmHT };
 }
 
 // Assiette courante = CA confirmé reçu (recu: true) + autres revenus de l'année courante
-function calcAssietteCourante(societeId) {
-  const missions = getMissionsActives(societeId);
-  let total = 0;
-  (STATE.paiements || [])
-    .filter(p => p.societe_id === societeId && p.recu === true)
-    .forEach(p => {
-      const m = missions.find(x => x.id === p.mission_id);
-      if (!m) return;
-      total += calcCRACell(m, p.annee_fact, p.mois_fact).caHT;
-    });
-  total += calcAutresRevenusAnnee(societeId, new Date().getFullYear());
-  return total;
+function calcAssietteCourante(societeId, annee = new Date().getFullYear()) {
+  const enc = calcEncaissementsAnnee(societeId, annee);
+  return enc.recuHT + calcAutresRevenusAnnee(societeId, annee);
 }
 
-// Assiette intermédiaire = confirmé + prévu + autres revenus
-function calcAssietteIntermediaire(societeId) {
-  const missions = getMissionsActives(societeId);
-  let total = 0;
-  (STATE.paiements || [])
-    .filter(p => p.societe_id === societeId && p.recu !== null && p.recu !== undefined)
-    .forEach(p => {
-      const m = missions.find(x => x.id === p.mission_id);
-      if (!m) return;
-      total += calcCRACell(m, p.annee_fact, p.mois_fact).caHT;
-    });
-  total += calcAutresRevenusAnnee(societeId, new Date().getFullYear());
-  return total;
+// Assiette intermédiaire = reçu + confirmé (en attente) + autres revenus
+function calcAssietteIntermediaire(societeId, annee = new Date().getFullYear()) {
+  const enc = calcEncaissementsAnnee(societeId, annee);
+  return enc.confirmHT + calcAutresRevenusAnnee(societeId, annee);
 }
 
 // Totaux annuels dépenses
@@ -2039,8 +2022,8 @@ function renderSocBilan(soc) {
   // ── Assiettes & totaux ───────────────────────────────────────────────────
   const totEnc              = calcEncaissementsAnnee(soc.id, annee);
   const totDeps             = calcDepensesAnnee(soc.id, annee);
-  const assietteCourante    = calcAssietteCourante(soc.id);
-  const assietteInter       = calcAssietteIntermediaire(soc.id);
+  const assietteCourante    = calcAssietteCourante(soc.id, annee);
+  const assietteInter       = calcAssietteIntermediaire(soc.id, annee);
   const assietteFin         = totEnc.caHT;
   const resultatCourant     = assietteCourante - totDeps.totalHT;
   const resultatInter       = assietteInter - totDeps.totalHT;
@@ -2667,8 +2650,8 @@ function calcScenariosIR(assiette, cfg) {
 function renderFiscalResultats(soc) {
   const cfg          = getBilanIRConfig(soc.id);
   const totDepsHT    = calcDepensesAnnee(soc.id, _bilanAnnee).totalHT;
-  const assietteCour = Math.max(0, calcAssietteCourante(soc.id)      - totDepsHT);
-  const assietteInter= Math.max(0, calcAssietteIntermediaire(soc.id) - totDepsHT);
+  const assietteCour = Math.max(0, calcAssietteCourante(soc.id, _bilanAnnee)      - totDepsHT);
+  const assietteInter= Math.max(0, calcAssietteIntermediaire(soc.id, _bilanAnnee) - totDepsHT);
   const assietteFin  = Math.max(0, calcEncaissementsAnnee(soc.id, _bilanAnnee).caHT - totDepsHT);
 
   // Pré-calculer les 3 sets pour pouvoir faire les deltas
@@ -2905,8 +2888,8 @@ function calcIS(assiette, cfg) {
 function renderISResultats(soc) {
   const cfg        = getISConfig(soc.id);
   const totDepsHT  = calcDepensesAnnee(soc.id, _bilanAnnee).totalHT;
-  const assietteCour  = Math.max(0, calcAssietteCourante(soc.id)       - totDepsHT);
-  const assietteInter = Math.max(0, calcAssietteIntermediaire(soc.id)  - totDepsHT);
+  const assietteCour  = Math.max(0, calcAssietteCourante(soc.id, _bilanAnnee)      - totDepsHT);
+  const assietteInter = Math.max(0, calcAssietteIntermediaire(soc.id, _bilanAnnee) - totDepsHT);
   const assietteFin   = Math.max(0, calcEncaissementsAnnee(soc.id, _bilanAnnee).caHT - totDepsHT);
 
   // Dépenses de type salaire (label contenant "salaire" ou catégorie 'salaire') — pour info
